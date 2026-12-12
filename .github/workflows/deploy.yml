@@ -131,7 +131,7 @@ jobs:
           SHA: ${{ needs.conferir.outputs.sha }}
         run: |
           marcador="$(grep -o '/_next/static/[^"]*\.js' out/index.html | head -1)"
-          for tentativa in 1 2 3 4 5 6; do
+          for _ in 1 2 3 4 5 6; do
             falhou=0
             for caminho in / /robots.txt /favicon.svg; do
               codigo="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "${SITE_URL}${caminho}" || true)"
