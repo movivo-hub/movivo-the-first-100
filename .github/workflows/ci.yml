@@ -1,0 +1,58 @@
+name: Movivo - CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  qualidade:
+    name: Movivo - Qualidade
+    uses: ./.github/workflows/qualidade.yml
+
+  seguranca:
+    name: Movivo - Segurança
+    uses: ./.github/workflows/seguranca.yml
+
+  testes:
+    name: Movivo - Testes
+    needs: qualidade
+    uses: ./.github/workflows/testes.yml
+
+  resultado:
+    name: Movivo - Resultado
+    needs: [qualidade, seguranca, testes]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Conferir todas as etapas
+        env:
+          QUALIDADE: ${{ needs.qualidade.result }}
+          SEGURANCA: ${{ needs.seguranca.result }}
+          TESTES: ${{ needs.testes.result }}
+        run: |
+          {
+            echo '### Movivo - Resultado'
+            echo '| Etapa | Situação |'
+            echo '|---|---|'
+            echo "| Qualidade | ${QUALIDADE} |"
+            echo "| Segurança | ${SEGURANCA} |"
+            echo "| Testes | ${TESTES} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for etapa in "$QUALIDADE" "$SEGURANCA" "$TESTES"; do
+            if [ "$etapa" != success ]; then
+              echo "::error::Há etapa que não passou. Abra o resumo para ver qual."
+              exit 1
+            fi
+          done
+          echo 'Todas as etapas passaram.'

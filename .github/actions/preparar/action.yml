@@ -1,0 +1,21 @@
+name: Movivo - Preparar ambiente
+description: Instala o Node da versão do .nvmrc e as dependências travadas pelo package-lock.json.
+
+inputs:
+  instalar:
+    description: Instala as dependências (npm ci).
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Node (versão do .nvmrc)
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version-file: .nvmrc
+        cache: npm
+
+    - name: Instalar dependências
+      if: inputs.instalar == 'true'
+      shell: bash
+      run: npm ci --no-audit --no-fund
