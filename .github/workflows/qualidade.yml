@@ -1,0 +1,84 @@
+name: Movivo - Qualidade
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  NEXT_PUBLIC_SITE_URL: https://convite.movivo.com.br
+  NEXT_PUBLIC_ALLOW_INDEXING: 'false'
+
+jobs:
+  codigo:
+    name: Movivo - Lint e tipos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Preparar ambiente
+        uses: ./.github/actions/preparar
+
+      - name: Lint (ESLint)
+        run: npm run lint
+
+      - name: Tipos (TypeScript)
+        run: npm run typecheck
+
+  build:
+    name: Movivo - Build estático
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Preparar ambiente
+        uses: ./.github/actions/preparar
+
+      - name: Build (exportação estática)
+        run: npm run build
+
+      - name: Conferir os arquivos publicados
+        run: |
+          for arquivo in out/index.html out/404.html out/robots.txt out/favicon.svg out/og.png; do
+            [ -s "$arquivo" ] || { echo "::error::O build não gerou ${arquivo}."; exit 1; }
+          done
+          grep -q "$NEXT_PUBLIC_SITE_URL" out/index.html || { echo "::error::out/index.html não referencia ${NEXT_PUBLIC_SITE_URL}."; exit 1; }
+          grep -q 'Disallow: /' out/robots.txt || { echo "::error::robots.txt deveria bloquear a indexação."; exit 1; }
+          if grep -rIl --include='*.html' -e '—' out; then
+            echo "::error::Há travessão no texto publicado."
+            exit 1
+          fi
+          {
+            echo '### Build estático'
+            echo "Tamanho de out/: $(du -sh out | cut -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  infra:
+    name: Movivo - Workflows do GitHub Actions
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Workflows (actionlint)
+        env:
+          VERSAO: 1.7.12
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          arquivo="actionlint_${VERSAO}_linux_amd64.tar.gz"
+          curl -sSfLo "$arquivo" "https://github.com/rhysd/actionlint/releases/download/v${VERSAO}/${arquivo}"
+          echo "${SHA256}  ${arquivo}" | sha256sum --check --strict
+          tar -xzf "$arquivo" actionlint
+          ./actionlint -color

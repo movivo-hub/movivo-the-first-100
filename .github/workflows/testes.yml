@@ -1,0 +1,64 @@
+name: Movivo - Testes
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  navegadores:
+    name: Movivo - Navegador (${{ matrix.projeto }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { projeto: chromium, navegador: chromium }
+          - { projeto: chromium-mobile, navegador: chromium }
+          - { projeto: webkit-mobile, navegador: webkit }
+    env:
+      NEXT_PUBLIC_SITE_URL: https://convite.movivo.com.br
+      NEXT_PUBLIC_ALLOW_INDEXING: 'false'
+      TEST_URL: http://127.0.0.1:4173
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Preparar ambiente
+        uses: ./.github/actions/preparar
+
+      - name: Build (exportação estática)
+        run: npm run build
+
+      - name: Instalar o navegador do Playwright
+        env:
+          NAVEGADOR: ${{ matrix.navegador }}
+        run: npx playwright install --with-deps "$NAVEGADOR"
+
+      - name: Servir o build como na produção
+        run: |
+          python3 -m http.server 4173 --bind 127.0.0.1 --directory out > /tmp/servidor.log 2>&1 &
+          for _ in $(seq 1 30); do
+            curl -sf -o /dev/null "$TEST_URL/" && exit 0
+            sleep 1
+          done
+          echo "::error::O servidor estático não respondeu."
+          cat /tmp/servidor.log
+          exit 1
+
+      - name: Testes ponta a ponta
+        env:
+          PROJETO: ${{ matrix.projeto }}
+        run: npx playwright test --project="$PROJETO"
+
+      - name: Guardar rastros das falhas
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rastros-${{ matrix.projeto }}
+          path: test-results/
+          retention-days: 7

@@ -1,0 +1,153 @@
+name: Movivo - Deploy
+
+on:
+  workflow_run:
+    workflows: [Movivo - CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-convite
+  cancel-in-progress: false
+
+env:
+  SITE_URL: https://convite.movivo.com.br
+  DESTINO: /opt/movivo/sites/convite
+
+jobs:
+  conferir:
+    name: Movivo - Conferir CI verde e VPS
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      checks: read
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+      publicar: ${{ steps.vps.outputs.publicar }}
+    steps:
+      - name: Só a main vai para produção
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Deploy só sai da main (pedido em ${GITHUB_REF_NAME})."
+          exit 1
+
+      - name: Commit a publicar
+        id: commit
+        env:
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: O CI deste commit precisa estar verde
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          conclusao="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?check_name=Movivo%20-%20Resultado" \
+            --jq '[.check_runs[].conclusion] | if index("success") then "success" else (first // "ausente") end')"
+          if [ "$conclusao" != success ]; then
+            echo "::error::O Movivo - CI do commit ${SHA::7} não está verde (${conclusao})."
+            exit 1
+          fi
+          echo "CI verde no commit ${SHA::7}."
+
+      - name: A VPS de produção está configurada
+        id: vps
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          faltam=()
+          [ -n "$VPS_HOST" ] || faltam+=(VPS_HOST)
+          [ -n "$VPS_SSH_KEY" ] || faltam+=(VPS_SSH_KEY)
+          [ -n "$VPS_KNOWN_HOSTS" ] || faltam+=(VPS_KNOWN_HOSTS)
+          if [ "${#faltam[@]}" -gt 0 ]; then
+            aviso="Deploy pulado: a VPS de produção ainda não está configurada (faltam os segredos ${faltam[*]})."
+            echo "::notice::${aviso}"
+            echo "${aviso}" >> "$GITHUB_STEP_SUMMARY"
+            echo "publicar=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publicar=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  publicar:
+    name: Movivo - Publicar o convite na VPS
+    needs: conferir
+    if: needs.conferir.outputs.publicar == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.conferir.outputs.sha }}
+          persist-credentials: false
+
+      - name: Preparar ambiente
+        uses: ./.github/actions/preparar
+
+      - name: Build de produção
+        env:
+          NEXT_PUBLIC_SITE_URL: ${{ env.SITE_URL }}
+          NEXT_PUBLIC_ALLOW_INDEXING: 'false'
+        run: npm run build
+
+      - name: Conferir o build antes de publicar
+        run: |
+          for arquivo in out/index.html out/404.html out/robots.txt out/favicon.svg; do
+            [ -s "$arquivo" ] || { echo "::error::O build não gerou ${arquivo}."; exit 1; }
+          done
+          grep -q "$SITE_URL" out/index.html || { echo "::error::out/index.html não referencia ${SITE_URL}."; exit 1; }
+          grep -q 'Disallow: /' out/robots.txt || { echo "::error::robots.txt deveria bloquear a indexação."; exit 1; }
+
+      - name: Chave SSH da VPS
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: Sincronizar com a VPS
+        env:
+          VPS: ${{ secrets.VPS_HOST }}
+        run: |
+          rsync -az --delete \
+            --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r \
+            -e 'ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes' \
+            out/ "${VPS}:${DESTINO}/"
+
+      - name: Teste de fumaça pelo Cloudflare
+        env:
+          SHA: ${{ needs.conferir.outputs.sha }}
+        run: |
+          marcador="$(grep -o '/_next/static/[^"]*\.js' out/index.html | head -1)"
+          for tentativa in 1 2 3 4 5 6; do
+            falhou=0
+            for caminho in / /robots.txt /favicon.svg; do
+              codigo="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "${SITE_URL}${caminho}" || true)"
+              [ "$codigo" = 200 ] || falhou=1
+            done
+            codigo="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "${SITE_URL}/nao-existe/" || true)"
+            [ "$codigo" = 404 ] || falhou=1
+            curl -s --max-time 20 "${SITE_URL}/" | grep -qF "$marcador" || falhou=1
+            if [ "$falhou" = 0 ]; then
+              {
+                echo '### Convite no ar'
+                echo "${SITE_URL}/ servindo o commit ${SHA::7}."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::O convite não respondeu como esperado em ${SITE_URL}."
+          exit 1
